@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/ChatPanel.tsx","./src/components/ConfirmDialog.tsx","./src/components/DirectoryView.tsx","./src/components/GraphView.tsx","./src/components/IngestForm.tsx"],"version":"5.9.3"}

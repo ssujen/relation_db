@@ -1,0 +1,23 @@
+# Add this site block to /etc/caddy/Caddyfile on ssujen-dev-vm (Caddy 2.6.x)
+# Generate a bcrypt password hash with: caddy hash-password
+relation.ssujen.ai {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		X-Frame-Options "DENY"
+	}
+
+	# Allow Android Chrome WebAPK installer to fetch public app manifest & icons
+	# while requiring HTTP Basic Auth for the app shell, JS bundles, and all /api/* routes.
+	@protected {
+		not path /manifest.webmanifest /icons/*
+	}
+
+	basicauth @protected {
+		ssu $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD_OUTPUT
+	}
+
+	reverse_proxy 127.0.0.1:8085
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=RelationDB Graph-Relational AI PWA (FastAPI/Uvicorn)
+After=network-online.target falkordb.service
+Wants=network-online.target falkordb.service
+
+[Service]
+Type=simple
+User=ssu
+Group=ssu
+WorkingDirectory=/home/ssu/relation_db
+EnvironmentFile=/home/ssu/relation_db/.env
+ExecStart=/home/ssu/relation_db/.venv/bin/uvicorn src.app:app --host 127.0.0.1 --port 8085 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

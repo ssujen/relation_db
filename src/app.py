@@ -1,275 +1,332 @@
 import os
 import sys
+from pathlib import Path
+from typing import Literal
 
 # Add project root to system path to resolve imports correctly
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import asyncio
-import streamlit as st
 from dotenv import load_dotenv
-from src.database import db_manager
-from src.agent import ask_agent, get_agent_config
-from google.antigravity import Agent
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
 
-# Load environment variables
+from src.agent import CHATS_DIR, chat_with_agent
+from src.database import db_manager
+
 load_dotenv()
 
-# Map GOOGLE_API_KEY to GEMINI_API_KEY if needed (Google Antigravity SDK expects GEMINI_API_KEY)
-if "GOOGLE_API_KEY" in os.environ and "GEMINI_API_KEY" not in os.environ:
-    os.environ["GEMINI_API_KEY"] = os.environ["GOOGLE_API_KEY"]
+SentimentType = Literal["hate", "dislike", "neutral", "like", "love"]
 
-# Page Setup & SEO Best Practices
-st.set_page_config(
-    page_title="Graph-Relational AI Agent Dashboard",
-    page_icon="🧬",
-    layout="wide",
-    initial_sidebar_state="expanded"
+PRESET_RELATIONSHIP_TYPES = [
+    "friend",
+    "spouse",
+    "boss",
+    "employee",
+    "sibling",
+    "enemy",
+    "colleague",
+    "partner",
+    "other",
+]
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
+class PersonIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    location: str = Field(default="", max_length=160)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Name cannot be blank.")
+        return cleaned
+
+    @field_validator("location")
+    @classmethod
+    def strip_location(cls, v: str) -> str:
+        return v.strip()
+
+
+class PersonUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    location: str | None = Field(default=None, max_length=160)
+
+    @field_validator("name")
+    @classmethod
+    def strip_optional_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Name cannot be blank.")
+        return cleaned
+
+
+class RelationshipIn(BaseModel):
+    person1_name: str = Field(..., min_length=1, max_length=120)
+    person1_location: str = Field(default="", max_length=160)
+    person2_name: str = Field(..., min_length=1, max_length=120)
+    person2_location: str = Field(default="", max_length=160)
+    type: str = Field(..., min_length=1, max_length=64)
+    sentiment: SentimentType = "neutral"
+
+    @field_validator("person1_name", "person2_name", "type")
+    @classmethod
+    def strip_required(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank.")
+        return cleaned
+
+    @field_validator("person1_location", "person2_location")
+    @classmethod
+    def strip_optional(cls, v: str) -> str:
+        return v.strip()
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    conversation_id: str | None = None
+
+    @field_validator("message")
+    @classmethod
+    def strip_message(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Message cannot be blank.")
+        return cleaned
+
+
+class ChatResetRequest(BaseModel):
+    conversation_id: str | None = None
+
+
+app = FastAPI(
+    title="RelationDB — Graph-Relational AI Dashboard",
+    version="2.0.0",
 )
 
-# Directory to save conversation state for persistence
-CHATS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.chats"))
-os.makedirs(CHATS_DIR, exist_ok=True)
 
-# Custom premium styling using HTML & CSS injection
-st.markdown(
-    """
-    <style>
-    /* Import Google Fonts */
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap');
+def _db_error(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"Database error: {str(exc)}")
 
-    /* Global Typography */
-    html, body, [class*="css"] {
-        font-family: 'Inter', sans-serif;
-    }
-    
-    h1, h2, h3 {
-        font-family: 'Outfit', sans-serif;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-    }
-    
-    /* Header Gradient styling */
-    .header-title {
-        background: linear-gradient(135deg, #a1c4fd 0%, #c2e9fb 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        font-size: 2.8rem;
-        margin-bottom: 0.5rem;
-    }
-    
-    .header-subtitle {
-        color: #8a99ad;
-        font-size: 1.1rem;
-        margin-bottom: 2rem;
-    }
 
-    /* Premium Glassmorphism Container */
-    .glass-card {
-        background: rgba(255, 255, 255, 0.03);
-        border-radius: 16px;
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        padding: 24px;
-        backdrop-filter: blur(12px);
-        box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
-        margin-bottom: 24px;
-        transition: all 0.3s ease;
-    }
-    .glass-card:hover {
-        border-color: rgba(255, 255, 255, 0.1);
-        box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4);
-    }
-
-    /* Custom buttons with micro-animations */
-    div.stButton > button {
-        background: linear-gradient(135deg, #6366f1 0%, #3b82f6 100%) !important;
-        color: white !important;
-        border: none !important;
-        border-radius: 10px !important;
-        padding: 12px 28px !important;
-        font-size: 1rem !important;
-        font-weight: 600 !important;
-        transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1) !important;
-        box-shadow: 0 4px 14px 0 rgba(99, 102, 241, 0.4) !important;
-    }
-    div.stButton > button:hover {
-        transform: translateY(-2px) !important;
-        box-shadow: 0 6px 20px 0 rgba(99, 102, 241, 0.6) !important;
-    }
-    div.stButton > button:active {
-        transform: translateY(0) !important;
-    }
-
-    /* Styled stats widget */
-    .stat-box {
-        text-align: center;
-        padding: 16px;
-        background: rgba(255, 255, 255, 0.015);
-        border-radius: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.03);
-    }
-    .stat-number {
-        font-size: 2.2rem;
-        font-weight: 700;
-        color: #60a5fa;
-        font-family: 'Outfit', sans-serif;
-    }
-    .stat-label {
-        font-size: 0.85rem;
-        color: #9ca3af;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True
-)
-
-# Header
-st.markdown('<div class="header-title">🧬 Graph-Relational AI Dashboard</div>', unsafe_allow_html=True)
-st.markdown('<div class="header-subtitle">Map human connections in FalkorDB and explore them using an autonomous AI Agent.</div>', unsafe_allow_html=True)
-
-# Session state initialization
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "conversation_id" not in st.session_state:
-    st.session_state.conversation_id = None
-
-# Sidebar Database Status
-with st.sidebar:
-    st.markdown("### 📊 Database Diagnostics")
-    
-    # Get database counts
+@app.get("/api/health")
+async def health():
     try:
-        nodes_res = db_manager.execute_query("MATCH (n:Person) RETURN count(n)")
-        nodes_count = nodes_res.result_set[0][0] if nodes_res.result_set else 0
-    except Exception:
-        nodes_count = 0
+        stats = await run_in_threadpool(db_manager.get_stats)
+        return {"status": "ok", "database": "connected", "stats": stats}
+    except Exception as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "database": "disconnected", "error": str(exc)},
+        )
 
+
+@app.get("/api/meta")
+async def metadata():
+    return {
+        "relationship_types": PRESET_RELATIONSHIP_TYPES,
+        "sentiments": ["hate", "dislike", "neutral", "like", "love"],
+    }
+
+
+@app.get("/api/graph")
+async def get_graph():
     try:
-        rels_res = db_manager.execute_query("MATCH ()-[r:RELATES_TO]->() RETURN count(r)")
-        rels_count = rels_res.result_set[0][0] if rels_res.result_set else 0
-    except Exception:
-        rels_count = 0
+        return await run_in_threadpool(db_manager.get_graph_snapshot)
+    except Exception as exc:
+        raise _db_error(exc)
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown(f"""
-        <div class="stat-box">
-            <div class="stat-number">{nodes_count}</div>
-            <div class="stat-label">People</div>
-        </div>
-        """, unsafe_allow_html=True)
-    with col2:
-        st.markdown(f"""
-        <div class="stat-box">
-            <div class="stat-number">{rels_count}</div>
-            <div class="stat-label">Edges</div>
-        </div>
-        """, unsafe_allow_html=True)
 
-    st.markdown("---")
-    st.markdown("### ⚠️ Database Controls")
-    if st.button("Clear Graph Database", help="Delete all nodes and edges"):
-        db_manager.clear_graph()
-        st.toast("Database cleared successfully!", icon="🗑️")
-        st.rerun()
+@app.post("/api/people", status_code=201)
+async def create_or_update_person(payload: PersonIn):
+    try:
+        await run_in_threadpool(db_manager.upsert_person, payload.name, payload.location)
+        return {"name": payload.name, "location": payload.location}
+    except Exception as exc:
+        raise _db_error(exc)
 
-    st.markdown("---")
-    st.markdown("### 💬 Chat Settings")
-    if st.button("Reset Conversation History"):
-        st.session_state.messages = []
-        st.session_state.conversation_id = None
-        st.toast("AI Agent conversation history reset!", icon="🧹")
-        st.rerun()
 
-# Layout: Ingestion Form (Left) & Chat Assistant (Right)
-col_form, col_chat = st.columns([1, 1.2], gap="large")
-
-with col_form:
-    st.markdown("### 📥 Ingest Relationship Tuple")
-    
-    with st.form("relationship_form", clear_on_submit=True):
-        st.markdown("**Person 1 (Source)**")
-        p1_name = st.text_input("Name", key="p1_name", placeholder="e.g. Alice")
-        p1_loc = st.text_input("Location", key="p1_loc", placeholder="e.g. New York")
-        
-        st.markdown("---")
-        st.markdown("**Relationship Properties**")
-        rel_type = st.selectbox(
-            "Relationship Type",
-            ["friend", "spouse", "boss", "employee", "sibling", "enemy", "colleague", "partner", "other"],
-            index=0
+@app.put("/api/people/{name}")
+async def update_person(name: str, payload: PersonUpdate):
+    try:
+        updated = await run_in_threadpool(
+            db_manager.update_person,
+            name,
+            payload.name,
+            payload.location,
         )
-        sentiment = st.select_slider(
-            "Emotional Sentiment",
-            options=["hate", "dislike", "neutral", "like", "love"],
-            value="neutral"
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except Exception as exc:
+        raise _db_error(exc)
+
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Person '{name}' not found.")
+    return updated
+
+
+@app.delete("/api/people/{name}")
+async def delete_person(name: str):
+    try:
+        deleted = await run_in_threadpool(db_manager.delete_person, name)
+    except Exception as exc:
+        raise _db_error(exc)
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Person '{name}' not found.")
+    return {"deleted": True, "name": name}
+
+
+@app.post("/api/relationships", status_code=201)
+async def create_or_update_relationship(payload: RelationshipIn):
+    try:
+        if payload.person1_location:
+            await run_in_threadpool(db_manager.upsert_person, payload.person1_name, payload.person1_location)
+        else:
+            await run_in_threadpool(
+                db_manager.upsert_person, payload.person1_name, "", True
+            )
+
+        if payload.person2_location:
+            await run_in_threadpool(db_manager.upsert_person, payload.person2_name, payload.person2_location)
+        else:
+            await run_in_threadpool(
+                db_manager.upsert_person, payload.person2_name, "", True
+            )
+
+        await run_in_threadpool(
+            db_manager.create_relationship,
+            payload.person1_name,
+            payload.person2_name,
+            payload.type,
+            payload.sentiment,
         )
-        
-        st.markdown("---")
-        st.markdown("**Person 2 (Target)**")
-        p2_name = st.text_input("Name", key="p2_name", placeholder="e.g. Bob")
-        p2_loc = st.text_input("Location", key="p2_loc", placeholder="e.g. Los Angeles")
-        
-        submitted = st.form_submit_value = st.form_submit_button("Add/Update Relationship")
-        
-        if submitted:
-            if not p1_name or not p2_name:
-                st.error("Please enter both Person names.")
-            else:
+        return {
+            "source": payload.person1_name,
+            "target": payload.person2_name,
+            "type": payload.type,
+            "sentiment": payload.sentiment,
+        }
+    except Exception as exc:
+        raise _db_error(exc)
+
+
+@app.delete("/api/relationships")
+async def delete_relationship(
+    source: str = Query(..., min_length=1),
+    target: str = Query(..., min_length=1),
+):
+    try:
+        deleted = await run_in_threadpool(db_manager.delete_relationship, source, target)
+    except Exception as exc:
+        raise _db_error(exc)
+
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Relationship from '{source}' to '{target}' not found.",
+        )
+    return {"deleted": True, "source": source, "target": target}
+
+
+@app.delete("/api/graph")
+async def clear_graph():
+    try:
+        await run_in_threadpool(db_manager.clear_graph)
+        return {"cleared": True}
+    except Exception as exc:
+        raise _db_error(exc)
+
+
+@app.post("/api/chat")
+async def chat(payload: ChatRequest):
+    try:
+        result = await chat_with_agent(
+            payload.message,
+            conversation_id=payload.conversation_id,
+            save_dir=CHATS_DIR,
+        )
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI Agent error: {str(exc)}")
+
+
+@app.post("/api/chat/reset")
+async def reset_chat(payload: ChatResetRequest | None = None):
+    if payload and payload.conversation_id:
+        # Remove persisted chat trajectory file if safe path inside CHATS_DIR
+        safe_name = os.path.basename(payload.conversation_id)
+        for candidate in (safe_name, f"traj-{safe_name}"):
+            full_path = os.path.join(CHATS_DIR, candidate)
+            if os.path.isfile(full_path):
                 try:
-                    # Ingest Person nodes
-                    db_manager.upsert_person(p1_name.strip(), p1_loc.strip())
-                    db_manager.upsert_person(p2_name.strip(), p2_loc.strip())
-                    # Ingest Directed Relationship
-                    db_manager.create_relationship(p1_name.strip(), p2_name.strip(), rel_type, sentiment)
-                    
-                    st.success(f"Successfully recorded: {p1_name} is a {rel_type} of {p2_name} ({sentiment})")
-                    # Rerun to update sidebar diagnostics
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Error saving to database: {str(e)}")
+                    os.remove(full_path)
+                except OSError:
+                    pass
+    return {"reset": True}
 
-with col_chat:
-    st.markdown("### 🤖 Query Graph with AI Agent")
-    st.info("Ask questions in plain English (e.g. 'Who does Alice love?' or 'Where does Bob live?').")
 
-    # Display chat conversation
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.write(msg["content"])
+# --- Static PWA Hosting ---
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="assets")
+if (FRONTEND_DIST / "icons").is_dir():
+    app.mount("/icons", StaticFiles(directory=FRONTEND_DIST / "icons"), name="icons")
 
-    # Chat input
-    if prompt := st.chat_input("Type your question here..."):
-        # Append user message
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.write(prompt)
 
-        # AI Agent response generation
-        with st.chat_message("assistant"):
-            with st.spinner("AI Agent is running Cypher queries on FalkorDB..."):
-                async def execute_agent():
-                    config = get_agent_config()
-                    # Apply conversation persistence if it exists
-                    if st.session_state.conversation_id:
-                        config.conversation_id = st.session_state.conversation_id
-                    config.save_dir = CHATS_DIR
+@app.get("/manifest.webmanifest")
+async def manifest():
+    path = FRONTEND_DIST / "manifest.webmanifest"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Web manifest not built yet.")
+    return FileResponse(
+        path,
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
 
-                    async with Agent(config=config) as agent:
-                        response = await agent.chat(prompt)
-                        ans = await response.text()
-                        # Save the updated conversation ID
-                        st.session_state.conversation_id = agent.conversation_id
-                        return ans
 
-                try:
-                    # Run the async function synchronously inside Streamlit
-                    agent_response = asyncio.run(execute_agent())
-                    st.write(agent_response)
-                    # Append assistant message
-                    st.session_state.messages.append({"role": "assistant", "content": agent_response})
-                except Exception as e:
-                    error_msg = f"AI Agent error: {str(e)}"
-                    st.error(error_msg)
-                    st.session_state.messages.append({"role": "assistant", "content": error_msg})
+@app.get("/sw.js")
+async def service_worker():
+    path = FRONTEND_DIST / "sw.js"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Service worker not built yet.")
+    return FileResponse(
+        path,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str):
+    if full_path.startswith("api/") or full_path == "api":
+        raise HTTPException(status_code=404, detail="API endpoint not found.")
+
+    if FRONTEND_DIST.is_dir():
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if (
+            full_path
+            and candidate.is_file()
+            and str(candidate).startswith(str(FRONTEND_DIST.resolve()))
+        ):
+            return FileResponse(candidate)
+
+        index_file = FRONTEND_DIST / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "message": "RelationDB API is running. Build frontend/ to serve the PWA.",
+        },
+    )

@@ -1,0 +1,15 @@
+[Unit]
+Description=FalkorDB (Redis 8 + FalkorDB Graph Module)
+After=network.target
+
+[Service]
+Type=simple
+User=ssu
+Group=ssu
+ExecStart=/usr/bin/redis-server --bind 127.0.0.1 --port 6379 --protected-mode yes --dir /home/ssu/relation_db_data --save 60 1 --appendonly yes --loadmodule /usr/local/lib/falkordb/falkordb.so
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
