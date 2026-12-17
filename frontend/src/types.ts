@@ -55,5 +55,7 @@ export const PRESET_TYPES = [
   'enemy',
   'colleague',
   'partner',
+  '親子',
+  '親戚',
   'other',
 ];
